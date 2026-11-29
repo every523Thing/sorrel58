@@ -20,7 +20,6 @@ from openai.types.responses import Response, ResponseInputParam
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
-from . import match as photo_match
 from . import patch, prompts
 from .powfix import fix_unary_pow
 from .budget import CREDIT_LIMIT, PRICING, SAFETY, Budget, worst_case
@@ -56,10 +55,6 @@ TEXT_CHECK_ID = 9984  # a second, independent text read; only items both reads a
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
 JUDGE_DRAW = 0.7
-TINY_EDIT = 0.03  # a child within 3% of the parent's length is a tiny edit
-SHRINK_EDIT = 0.10  # a child more than 10% shorter is a shrink
-GATE_MATCH_W = 1.0  # weight of the pixel photo-match lift in the gate (penalty points per match unit)
-GATE_T = 0.0  # with a photo-match, the child stays if gap + GATE_MATCH_W * lift >= -GATE_T
 CHECK_SEVERITY = 5
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
@@ -517,7 +512,6 @@ class Candidate:
     fixes: list[str] = field(default_factory=list)
     notes: str = ""
     shots: list[bytes] = field(default_factory=list)
-    gate_match: float | None = None  # pixel photo-match of the four judge views
 
 
 @dataclass
@@ -623,10 +617,6 @@ class Pipeline:
         self.renderer = PatientRenderer(renderer)
         self.budget = Budget()
         self.target = {"type": "input_image", "image_url": png_data_url(image), "detail": "high"}
-        try:
-            self._gate_photo = photo_match.photo_appearance(image)  # the photo's appearance, for the gate only (no calls)
-        except Exception:
-            self._gate_photo = None
         self.digest = hashlib.sha256(image).hexdigest()
         self.best_so_far: str | None = None
         self.wrapper = WRAPPER
@@ -774,13 +764,11 @@ class Pipeline:
         return found
 
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0) -> bool:
-        if len(parent.shots) < 4 or len(child.shots) < 4:
+        if len(parent.shots) < 2 or len(child.shots) < 2:
             return False
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
-        view, where = ((3, "the front, from slightly above"), (2, "the front, from slightly below"),
-                       (1, "slightly right of the front"))[index % 3]  # the second ask rotates over the views the first never reads
         asks = ((parent.shots[0], child.shots[0], "slightly left of the front", True),
-                (child.shots[view], parent.shots[view], where, False))
+                (child.shots[1], parent.shots[1], "slightly right of the front", False))
         calls = [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
@@ -797,37 +785,9 @@ class Pipeline:
                 continue
             gaps.append(one - two if parent_first else two - one)
             notes.append((f"from {angle}", parent_first, str(answer.get("issues", ""))))
-        if not gaps:
-            kept = False
-        elif self._gate_photo is None:
-            kept = sum(gaps) / len(gaps) >= -JUDGE_DRAW  # no photo-match available: the plain rule
-        else:
-            lift = self._gate_match(child) - self._gate_match(parent)  # the free pixel photo-match score, no calls
-            score = sum(gaps) / len(gaps) + GATE_MATCH_W * lift
-            ratio = len(child.raw) / max(1, len(parent.raw))
-            if ratio < 1 - SHRINK_EDIT:
-                kept = score >= 1.0  # a child that drops much of the module must be clearly better
-            elif abs(ratio - 1) <= TINY_EDIT:
-                kept = score >= -JUDGE_DRAW  # tiny edits the gate cannot see: keep unless clearly worse
-            else:
-                kept = score >= -GATE_T
+        kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
         self.gate_notes = gate_notes(notes, kept)
         return kept
-
-    def _gate_match(self, candidate: Candidate) -> float:
-        """Mean pixel photo-match of the candidate's four judge views (0 when unavailable)."""
-        if self._gate_photo is None or len(candidate.shots) < 4:
-            return 0.0
-        if candidate.gate_match is None:
-            tiles = [Image.open(io.BytesIO(b)).convert("RGB") for b in candidate.shots[:4]]
-            w, h = tiles[0].size
-            sheet = Image.new("RGB", (2 * w, 2 * h), "white")
-            for k, t in enumerate(tiles):
-                sheet.paste(t, ((k % 2) * w, (k // 2) * h))
-            buffer = io.BytesIO()
-            sheet.save(buffer, "PNG")
-            candidate.gate_match = photo_match.grid_score(buffer.getvalue(), self._gate_photo)
-        return candidate.gate_match
 
     def fits(self, call: Call) -> bool:
         text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
@@ -918,7 +878,7 @@ class Pipeline:
         except RenderRejected as rejection:
             return source, rejection.detail_json
         candidate = Candidate(name, source, view_sheet(views), grid, raw, views)
-        candidate.shots = judge_shots(front)  # all four judge views: the gate asks on left and above, the photo-match uses all
+        candidate.shots = judge_shots(front)[:2]
         return candidate
 
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
