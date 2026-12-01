@@ -24,7 +24,7 @@ from . import patch, prompts
 from .powfix import fix_unary_pow
 from .budget import CREDIT_LIMIT, PRICING, SAFETY, Budget, worst_case
 from .fallback import fallback_module
-from .images import data_url, object_closeup, png_data_url, to_jpeg, view_sheet, zoomed_views
+from .images import data_url, detail_sheet, object_closeup, png_data_url, to_jpeg, view_sheet, zoomed_views
 
 SOL = "gpt-6.1-sol"
 ASTRA = "gpt-6-astra"
@@ -56,6 +56,7 @@ CHECK_ID = 9950
 CRITIQUE_ID = 9400
 JUDGE_DRAW = 0.7
 CHECK_SEVERITY = 5
+DETAIL_FROM = 6  # from the seventh round, a kept change that lost fine detail is shown to the next rewrite
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
@@ -512,6 +513,7 @@ class Candidate:
     fixes: list[str] = field(default_factory=list)
     notes: str = ""
     shots: list[bytes] = field(default_factory=list)
+    restore: tuple[str, str, bytes] | None = None  # line, caption and sheet: fine detail its keep lost
 
 
 @dataclass
@@ -857,14 +859,17 @@ class Pipeline:
         return Call(request_id, model, self.instructions, content, effort, cap)
 
     def rewrite_call(self, request_id: int, model: str, effort: str, parent: Candidate, focus: str = "", extra: str = "",
-                     patch_edit: bool = False) -> Call:
+                     patch_edit: bool = False, restore: tuple[str, str, bytes] | None = None) -> Call:
         views = [{"type": "input_image", "image_url": data_url(view), "detail": "high"} for view in parent.views]
+        sheet = [{"type": "input_text", "text": restore[1]},
+                 {"type": "input_image", "image_url": data_url(restore[2]), "detail": "high"}] if restore else []
         call = self.module_call(request_id, model, effort, [
             {"type": "input_text", "text": "Current module, in order: 30 degrees left, 30 degrees right, from slightly below, from above; then the second-stage grid."},
             *views,
             {"type": "input_image", "image_url": data_url(parent.sides), "detail": "high"},
             {"type": "input_text", "text": prompts.rewrite_template("patch" if patch_edit else "full", self.plan.keep_dark).format(
                 source=parent.raw, focus=prompts.REWRITE_FOCUS[focus] + extra)},
+            *sheet,
         ])
         if patch_edit:
             call.instructions = prompts.patch_instructions(self.instructions)
@@ -878,8 +883,26 @@ class Pipeline:
         except RenderRejected as rejection:
             return source, rejection.detail_json
         candidate = Candidate(name, source, view_sheet(views), grid, raw, views)
-        candidate.shots = judge_shots(front)[:2]
+        candidate.shots = judge_shots(front)  # the gate uses the first two; all four measure fine detail
         return candidate
+
+    @staticmethod
+    def restore_note(parent: Candidate, child: Candidate) -> tuple[str, str, bytes] | None:
+        """For a kept child that lost fine detail against its parent on the judge's views: the line for the next rewrite,
+        the sheet's caption and the sheet. None when it did not, or when it cannot be measured."""
+        if len(parent.shots) < 4 or len(child.shots) < 4:
+            return None
+        try:
+            found = detail_sheet(parent.shots[:4], child.shots[:4])
+        except Exception:  # noqa: BLE001  a measurement must never cost the chain
+            return None
+        if found is None:
+            return None
+        sheet, rows, mapped = found
+        cameras = " and ".join(prompts.DETAIL_CAMERAS[view] for view, _ in rows)
+        losses = " and ".join(f"{percent}% less {prompts.DETAIL_CAMERAS[view]}" for view, percent in rows)
+        caption = (prompts.DETAIL_SHEET if mapped else prompts.DETAIL_SHEET_PAIR).format(cameras=cameras)
+        return prompts.DETAIL_CHECK.format(losses=losses), caption, sheet
 
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
                 bases: dict[int, str] | None = None) -> list[Candidate | None]:
@@ -1127,9 +1150,11 @@ class Pipeline:
             for number, (model, effort) in enumerate(step.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
                 extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
-                call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
+                if parent.restore is not None:
+                    extra += parent.restore[0]
+                call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch, parent.restore)
                 if step.fallback and not self.fits(call):
-                    call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
+                    call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch, parent.restore)
                 if step.patch:
                     bases[len(calls)] = parent.raw
                 calls.append(call)
@@ -1144,6 +1169,8 @@ class Pipeline:
             if child is not None:
                 if self.judge_pick(pool, survivors[owner], child, select_id + 2 * owner, index):
                     kept[owner] = child
+                    if index >= DETAIL_FROM:
+                        child.restore = self.restore_note(survivors[owner], child)
                 self.history.append((index, child.notes, kept[owner] is child))
                 self.changes.append((index, code_changes(survivors[owner].raw, child.raw), kept[owner] is child))
         return kept
